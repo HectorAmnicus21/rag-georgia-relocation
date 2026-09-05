@@ -3,27 +3,36 @@ rag_pipeline.py
 
 The core RAG logic: given a question, retrieve the most relevant chunks
 from the Chroma vector store (built by ingest.py) and pass them as context
-to a local LLM (via Ollama) to generate a grounded answer.
+to an LLM to generate a grounded answer.
+
+Supports two LLM backends, selected via the LLM_BACKEND environment
+variable:
+  - "ollama" (default) -- local model via Ollama. Used for local
+    development; needs enough RAM to run the model.
+  - "gemini" -- Google's free-tier Gemini API. Used for the cloud
+    deployment (Cloud Run), where the container doesn't have enough
+    memory to run a local model. Requires GEMINI_API_KEY to be set.
 
 Can be run directly for a quick command-line test, or imported by app.py
 (the Streamlit UI).
 
 Usage:
-    python rag_pipeline.py "Нужна ли виза гражданину Армении для въезда в Грузию?"
+    python rag_pipeline.py "your question" [--lang=en|ru]
+    set LLM_BACKEND=gemini & set GEMINI_API_KEY=... & python rag_pipeline.py "..."
 """
 
+import os
 import sys
 
 import chromadb
 from llama_index.core import VectorStoreIndex, Settings
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.llms.ollama import Ollama
-from llama_index.vector_stores.chroma import ChromaVectorStore
 
 PERSIST_DIR = "chroma_db"
 COLLECTION_NAME = "georgia_relocation"
 EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-LLM_MODEL_NAME = "llama3.2"
+OLLAMA_MODEL_NAME = "llama3.2"
+GEMINI_MODEL_NAME = "models/gemini-3.6-flash"
 TOP_K = 3  # how many chunks to retrieve per question
 
 SYSTEM_PROMPTS = {
@@ -38,19 +47,45 @@ Answer in English, concisely and to the point.""",
 }
 
 
+def _build_llm():
+    """Build the LLM based on LLM_BACKEND env var. Defaults to Ollama (local)."""
+    backend = os.environ.get("LLM_BACKEND", "ollama").lower()
+
+    if backend == "gemini":
+        from llama_index.llms.gemini import Gemini
+
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "LLM_BACKEND=gemini but GEMINI_API_KEY is not set. "
+                "Get a free key at aistudio.google.com and set it as an env var."
+            )
+        print(f"Using Gemini backend ({GEMINI_MODEL_NAME})")
+        return Gemini(model=GEMINI_MODEL_NAME, api_key=api_key)
+
+    elif backend == "ollama":
+        from llama_index.llms.ollama import Ollama
+
+        print(f"Using Ollama backend ({OLLAMA_MODEL_NAME}, local)")
+        # context_window/num_ctx capped explicitly -- without this, Ollama can try
+        # to allocate a huge KV cache (llama3.2 supports up to 128k context) and
+        # run out of memory on a normal machine. 4096 tokens is more than enough
+        # for our short retrieved chunks + question.
+        return Ollama(
+            model=OLLAMA_MODEL_NAME,
+            request_timeout=180.0,
+            context_window=4096,
+            additional_kwargs={"num_ctx": 4096},
+        )
+
+    else:
+        raise ValueError(f"Unknown LLM_BACKEND '{backend}'. Use 'ollama' or 'gemini'.")
+
+
 def load_index():
     """Load the embedding model, LLM, and the existing Chroma index (do this once)."""
     Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL_NAME)
-    # context_window/num_ctx capped explicitly -- without this, Ollama can try to
-    # allocate a huge KV cache (llama3.2 supports up to 128k context) and run out
-    # of memory on a normal machine. 4096 tokens is more than enough for our
-    # short retrieved chunks + question.
-    Settings.llm = Ollama(
-        model=LLM_MODEL_NAME,
-        request_timeout=180.0,
-        context_window=4096,
-        additional_kwargs={"num_ctx": 4096},
-    )
+    Settings.llm = _build_llm()
 
     chroma_client = chromadb.PersistentClient(path=PERSIST_DIR)
     chroma_collection = chroma_client.get_or_create_collection(COLLECTION_NAME)
@@ -60,7 +95,9 @@ def load_index():
             f"Chroma collection '{COLLECTION_NAME}' is empty. Run ingest.py first."
         )
 
-    vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
+    vector_store_kwargs = {"chroma_collection": chroma_collection}
+    from llama_index.vector_stores.chroma import ChromaVectorStore
+    vector_store = ChromaVectorStore(**vector_store_kwargs)
     return VectorStoreIndex.from_vector_store(vector_store)
 
 

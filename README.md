@@ -5,6 +5,9 @@ relocating and job hunting in Georgia (Tbilisi) — grounded strictly in a
 small local document corpus, instead of relying on the LLM's general
 knowledge (which, as shown below, isn't always reliable).
 
+**Live demo:** https://rag-georgia-709560494337.europe-west1.run.app/
+*(deployed on Google Cloud Run — see [Deployment](#deployment) for notes on cold starts)*
+
 Built as a portfolio project for transitioning from QA Automation into
 MLOps / AI Engineering roles. Companion project: [llm-eval-harness](https://github.com/HectorAmnicus21/llm-eval-harness).
 
@@ -48,9 +51,13 @@ data/*.txt  →  ingest.py  →  Chroma (local vector store, ./chroma_db)
 ```
 
 - **Embeddings:** `sentence-transformers/all-MiniLM-L6-v2` — local, free, no API key.
-- **Vector store:** [Chroma](https://www.trychroma.com/), persisted to disk.
+- **Vector store:** [Chroma](https://www.trychroma.com/), persisted to disk
+  (baked into the Docker image at build time for deployment).
 - **Orchestration:** [LlamaIndex](https://www.llamaindex.ai/).
-- **Generation model:** `llama3.2`, local via [Ollama](https://ollama.com) — free, no API key.
+- **Generation model:** switchable via the `LLM_BACKEND` environment variable:
+  - `ollama` — `llama3.2`, local, free, no API key (default for local dev).
+  - `gemini` — `models/gemini-3.6-flash` via the Gemini API (used for the
+    deployed cloud version, since Cloud Run has no GPU/Ollama runtime).
 - **UI:** Streamlit chat interface with an English/Russian language toggle,
   showing the source chunks and similarity scores behind every answer.
 
@@ -63,10 +70,14 @@ data/*.txt  →  ingest.py  →  Chroma (local vector store, ./chroma_db)
   the corpus changes.
 - **`rag_pipeline.py`** — the core RAG logic: retrieves the top-k relevant
   chunks for a question and generates a grounded answer, in either English
-  or Russian. Can be run directly from the command line for quick testing.
+  or Russian, using whichever backend `LLM_BACKEND` selects. Can be run
+  directly from the command line for quick testing.
 - **`app.py`** — Streamlit chat UI wrapping the pipeline, with an
   expandable "sources" panel under every answer and a language toggle
   (defaults to English).
+- **`Dockerfile`, `.dockerignore`, `requirements.txt`** — container build
+  for Cloud Run deployment (vector index built into the image, Gemini
+  backend baked in as the runtime default).
 
 ## A concrete pitfall hit during development: context-window OOM
 
@@ -94,7 +105,33 @@ project on modest hardware.
   with their scores so the user can judge relevance themselves.
 - No automated evaluation of RAG answer quality yet (see Next steps).
 
-## Setup & usage
+## Deployment
+
+The app is deployed on **Google Cloud Run** (region `europe-west1`),
+containerized with Docker. Since Cloud Run has no GPU and no Ollama
+runtime, the deployed container runs on the **Gemini API backend**
+(`LLM_BACKEND=gemini`) instead of local Ollama; the vector index is built
+into the image at build time so no ingestion step runs at container start.
+
+**Live URL:** https://rag-georgia-709560494337.europe-west1.run.app/
+
+**Cold starts:** like most serverless platforms, Cloud Run scales the
+container down to zero after a period of no traffic. The first request
+after such a gap has to spin the container back up, which can take several
+seconds to load; subsequent requests are fast until the container is idled
+down again. This is expected serverless behavior, not an application bug —
+it could be avoided by setting a minimum instance count, at the cost of the
+free tier.
+
+To build and run the container locally:
+
+```bash
+docker build -t rag-georgia:latest .
+docker run -p 8080:8080 -e GEMINI_API_KEY=your_key_here rag-georgia:latest
+# then open http://localhost:8080
+```
+
+## Setup & usage (local, Ollama backend)
 
 ```bash
 # 1. Install Ollama (https://ollama.com) and pull a model
